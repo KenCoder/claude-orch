@@ -169,7 +169,7 @@ export function ConversationView() {
               message={msg}
               streamingContent={
                 msg.status === "streaming"
-                  ? streamingContent.get(msg.id)
+                  ? streamingContent[msg.id]
                   : undefined
               }
             />

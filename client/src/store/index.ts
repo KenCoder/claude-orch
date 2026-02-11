@@ -25,13 +25,13 @@ interface AppState {
   setActiveConversationId: (id: string | null) => void;
 
   // Messages for active conversation
-  messages: Map<string, Message[]>;
+  messages: Record<string, Message[]>;
   setMessages: (conversationId: string, messages: Message[]) => void;
   addMessage: (conversationId: string, message: Message) => void;
   updateMessage: (conversationId: string, messageId: string, updates: Partial<Message>) => void;
 
   // Streaming content
-  streamingContent: Map<string, string>;
+  streamingContent: Record<string, string>;
   setStreamingContent: (messageId: string, content: string) => void;
   clearStreamingContent: (messageId: string) => void;
 
@@ -95,52 +95,43 @@ export const useStore = create<AppState>((set) => ({
   setActiveConversationId: (id) => set({ activeConversationId: id }),
 
   // Messages
-  messages: new Map(),
+  messages: {},
   setMessages: (conversationId, messages) =>
-    set((state) => {
-      const newMap = new Map(state.messages);
-      newMap.set(conversationId, messages);
-      return { messages: newMap };
-    }),
+    set((state) => ({
+      messages: { ...state.messages, [conversationId]: messages },
+    })),
   addMessage: (conversationId, message) =>
     set((state) => {
-      const newMap = new Map(state.messages);
-      const existing = newMap.get(conversationId) || [];
+      const existing = state.messages[conversationId] || [];
       // Avoid duplicates
-      if (existing.some((m) => m.id === message.id)) {
-        newMap.set(
-          conversationId,
-          existing.map((m) => (m.id === message.id ? message : m))
-        );
-      } else {
-        newMap.set(conversationId, [...existing, message]);
-      }
-      return { messages: newMap };
+      const updated = existing.some((m) => m.id === message.id)
+        ? existing.map((m) => (m.id === message.id ? message : m))
+        : [...existing, message];
+      return { messages: { ...state.messages, [conversationId]: updated } };
     }),
   updateMessage: (conversationId, messageId, updates) =>
     set((state) => {
-      const newMap = new Map(state.messages);
-      const existing = newMap.get(conversationId) || [];
-      newMap.set(
-        conversationId,
-        existing.map((m) => (m.id === messageId ? { ...m, ...updates } : m))
-      );
-      return { messages: newMap };
+      const existing = state.messages[conversationId] || [];
+      return {
+        messages: {
+          ...state.messages,
+          [conversationId]: existing.map((m) =>
+            m.id === messageId ? { ...m, ...updates } : m
+          ),
+        },
+      };
     }),
 
   // Streaming
-  streamingContent: new Map(),
+  streamingContent: {},
   setStreamingContent: (messageId, content) =>
-    set((state) => {
-      const newMap = new Map(state.streamingContent);
-      newMap.set(messageId, content);
-      return { streamingContent: newMap };
-    }),
+    set((state) => ({
+      streamingContent: { ...state.streamingContent, [messageId]: content },
+    })),
   clearStreamingContent: (messageId) =>
     set((state) => {
-      const newMap = new Map(state.streamingContent);
-      newMap.delete(messageId);
-      return { streamingContent: newMap };
+      const { [messageId]: _, ...rest } = state.streamingContent;
+      return { streamingContent: rest };
     }),
 
   // Pending messages

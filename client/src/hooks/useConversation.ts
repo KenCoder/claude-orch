@@ -1,13 +1,15 @@
-import { useEffect, useCallback, useState } from "react";
+import { useEffect, useCallback, useState, useMemo } from "react";
 import { useStore } from "../store";
 import * as api from "../lib/api";
+
+const EMPTY_MESSAGES: never[] = [];
 
 export function useConversation(conversationId: string | null) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const messages = useStore(
-    (s) => (conversationId ? s.messages.get(conversationId) : undefined) || []
+    (s) => (conversationId ? s.messages[conversationId] : undefined) ?? EMPTY_MESSAGES
   );
   const conversation = useStore((s) =>
     s.conversations.find((c) => c.id === conversationId)
