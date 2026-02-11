@@ -1,5 +1,4 @@
-import { query } from "@anthropic-ai/claude-code";
-import { spawn } from "child_process";
+import { spawn, type ChildProcess } from "child_process";
 import { v4 as uuid } from "uuid";
 import type { DB } from "./db.js";
 import type { Conversation, Message, ConversationStatus } from "./types.js";
@@ -7,7 +6,7 @@ import type { WSBroadcaster } from "./ws.js";
 
 interface RunningSession {
   conversationId: string;
-  abortController: AbortController;
+  process: ChildProcess;
 }
 
 export class ClaudeManager {
@@ -55,7 +54,6 @@ export class ClaudeManager {
 
     const prompt = initialPrompt || "You are ready to help. What would you like to work on?";
 
-    // Create user message record
     const userMsg: Message = {
       id: uuid(),
       conversation_id: conv.id,
@@ -95,7 +93,6 @@ export class ClaudeManager {
       return msg;
     }
 
-    // Create user message
     const userMsg: Message = {
       id: uuid(),
       conversation_id: conversationId,
@@ -110,7 +107,6 @@ export class ClaudeManager {
       payload: { conversation_id: conversationId, message: userMsg },
     });
 
-    // Run Claude
     this.runClaudeQuery(conversationId, content).catch((err) => {
       console.error(`Error running Claude for ${conversationId}:`, err);
     });
@@ -122,15 +118,8 @@ export class ClaudeManager {
     const conv = this.db.getConversation(conversationId);
     if (!conv) return;
 
-    const abortController = new AbortController();
-    this.runningSessions.set(conversationId, {
-      conversationId,
-      abortController,
-    });
-
     this.updateConversationStatus(conversationId, "running");
 
-    // Create placeholder assistant message for streaming
     const assistantMsg: Message = {
       id: uuid(),
       conversation_id: conversationId,
@@ -142,65 +131,113 @@ export class ClaudeManager {
     this.db.createMessage(assistantMsg);
 
     try {
-      const queryOptions: Record<string, unknown> = {
-        cwd: conv.work_dir,
-        allowedTools: [
-          "Read", "Edit", "Write", "Bash", "Glob", "Grep",
-          "WebFetch", "WebSearch", "NotebookEdit", "TodoWrite",
-        ],
-        permissionMode: "bypassPermissions" as const,
-      };
+      // Build CLI arguments
+      const args: string[] = [
+        "-p", prompt,
+        "--output-format", "stream-json",
+        "--verbose",
+        "--dangerously-skip-permissions",
+      ];
 
+      // Resume existing session if we have one
       if (conv.session_id) {
-        queryOptions.resume = conv.session_id;
+        args.push("--resume", conv.session_id);
       }
 
-      const response = query({
-        prompt,
-        options: queryOptions as Parameters<typeof query>[0]["options"],
-        abortController,
+      const proc = spawn("claude", args, {
+        cwd: conv.work_dir,
+        env: { ...process.env },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+
+      this.runningSessions.set(conversationId, {
+        conversationId,
+        process: proc,
       });
 
       let fullContent = "";
       let sessionId: string | null = conv.session_id;
       const toolUses: Array<{ name: string; input: unknown }> = [];
+      let lineBuffer = "";
 
-      for await (const event of response) {
-        if (abortController.signal.aborted) break;
+      // Parse newline-delimited JSON from stdout
+      proc.stdout.on("data", (chunk: Buffer) => {
+        lineBuffer += chunk.toString();
+        const lines = lineBuffer.split("\n");
+        // Keep the last incomplete line in the buffer
+        lineBuffer = lines.pop() || "";
 
-        if (event.type === "system" && "session_id" in event) {
-          sessionId = (event as Record<string, unknown>).session_id as string;
-          this.db.updateConversation(conversationId, { session_id: sessionId });
-        } else if (event.type === "assistant") {
-          const msg = event as Record<string, unknown>;
-          const message = msg.message as { content?: Array<Record<string, unknown>> } | undefined;
-          if (message?.content) {
-            for (const block of message.content) {
-              if ("text" in block && typeof block.text === "string") {
-                fullContent += block.text;
-                this.broadcaster.broadcastToConversation(conversationId, {
-                  type: "message:stream",
-                  payload: {
-                    conversation_id: conversationId,
-                    message_id: assistantMsg.id,
-                    content: fullContent,
-                    done: false,
-                  },
-                });
-              } else if ("name" in block) {
-                toolUses.push({
-                  name: block.name as string,
-                  input: block.input,
-                });
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          try {
+            const event = JSON.parse(trimmed);
+            this.handleStreamEvent(
+              conversationId,
+              assistantMsg.id,
+              event,
+              { fullContent, sessionId, toolUses }
+            );
+            // Update accumulated state from handler
+            if (event.type === "system" && event.session_id) {
+              sessionId = event.session_id;
+            }
+            if (event.type === "assistant" && event.message?.content) {
+              for (const block of event.message.content) {
+                if (block.type === "text" || ("text" in block && typeof block.text === "string")) {
+                  fullContent += block.text;
+                } else if (block.type === "tool_use" || "name" in block) {
+                  toolUses.push({ name: block.name, input: block.input });
+                }
               }
             }
-          }
-        } else if (event.type === "result") {
-          const result = event as Record<string, unknown>;
-          if (typeof result.result === "string" && result.result.length > 0) {
-            fullContent = result.result;
+            if (event.type === "result" && typeof event.result === "string" && event.result.length > 0) {
+              fullContent = event.result;
+            }
+          } catch {
+            // Skip non-JSON lines (e.g. stderr leaking into stdout)
           }
         }
+      });
+
+      let stderrOutput = "";
+      proc.stderr.on("data", (chunk: Buffer) => {
+        stderrOutput += chunk.toString();
+      });
+
+      // Wait for process to complete
+      const exitCode = await new Promise<number | null>((resolve) => {
+        proc.on("close", (code) => resolve(code));
+        proc.on("error", (err) => {
+          console.error(`Claude process error for ${conversationId}:`, err);
+          resolve(1);
+        });
+      });
+
+      // Process any remaining buffered data
+      if (lineBuffer.trim()) {
+        try {
+          const event = JSON.parse(lineBuffer.trim());
+          if (event.type === "result" && typeof event.result === "string" && event.result.length > 0) {
+            fullContent = event.result;
+          }
+          if (event.type === "system" && event.session_id) {
+            sessionId = event.session_id;
+          }
+        } catch {
+          // Not valid JSON
+        }
+      }
+
+      // Update session ID for future resumption
+      if (sessionId && sessionId !== conv.session_id) {
+        this.db.updateConversation(conversationId, { session_id: sessionId });
+      }
+
+      if (exitCode !== 0 && !fullContent) {
+        throw new Error(
+          stderrOutput.trim() || `Claude process exited with code ${exitCode}`
+        );
       }
 
       // Finalize message
@@ -263,6 +300,37 @@ export class ClaudeManager {
     }
   }
 
+  private handleStreamEvent(
+    conversationId: string,
+    messageId: string,
+    event: Record<string, unknown>,
+    state: { fullContent: string; sessionId: string | null; toolUses: Array<{ name: string; input: unknown }> }
+  ) {
+    // Stream text content to the client as it arrives
+    if (event.type === "assistant" && event.message) {
+      const message = event.message as { content?: Array<Record<string, unknown>> };
+      if (message.content) {
+        let textSoFar = state.fullContent;
+        for (const block of message.content) {
+          if (block.type === "text" || ("text" in block && typeof block.text === "string")) {
+            textSoFar += block.text as string;
+          }
+        }
+        if (textSoFar !== state.fullContent) {
+          this.broadcaster.broadcastToConversation(conversationId, {
+            type: "message:stream",
+            payload: {
+              conversation_id: conversationId,
+              message_id: messageId,
+              content: textSoFar,
+              done: false,
+            },
+          });
+        }
+      }
+    }
+  }
+
   private async processPendingMessages(conversationId: string): Promise<void> {
     const messages = this.db.getMessages(conversationId, 1000);
     const pendingMsg = messages.find(
@@ -292,7 +360,7 @@ export class ClaudeManager {
   stopConversation(conversationId: string): void {
     const session = this.runningSessions.get(conversationId);
     if (session) {
-      session.abortController.abort();
+      session.process.kill("SIGTERM");
       this.runningSessions.delete(conversationId);
     }
     this.updateConversationStatus(conversationId, "stopped");
